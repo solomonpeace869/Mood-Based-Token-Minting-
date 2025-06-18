@@ -1,0 +1,189 @@
+(define-fungible-token mood-token)
+
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-invalid-mood (err u101))
+(define-constant err-oracle-not-authorized (err u102))
+(define-constant err-insufficient-balance (err u103))
+(define-constant err-mint-limit-exceeded (err u104))
+(define-constant err-cooldown-active (err u105))
+
+(define-data-var oracle-address (optional principal) none)
+(define-data-var current-mood int 0)
+(define-data-var last-mood-update uint u0)
+(define-data-var total-minted uint u0)
+(define-data-var mint-multiplier uint u100)
+(define-data-var max-mint-per-update uint u1000)
+(define-data-var cooldown-period uint u144)
+
+(define-map user-last-mint principal uint)
+(define-map mood-history uint {mood: int, timestamp: uint, minter: principal})
+(define-map authorized-oracles principal bool)
+
+(define-read-only (get-name)
+    (ok "Mood Token"))
+
+(define-read-only (get-symbol)
+    (ok "MOOD"))
+
+(define-read-only (get-decimals)
+    (ok u6))
+
+(define-read-only (get-balance (who principal))
+    (ok (ft-get-balance mood-token who)))
+
+(define-read-only (get-total-supply)
+    (ok (ft-get-supply mood-token)))
+
+(define-read-only (get-current-mood)
+    (var-get current-mood))
+
+(define-read-only (get-last-mood-update)
+    (var-get last-mood-update))
+
+(define-read-only (get-total-minted)
+    (var-get total-minted))
+
+(define-read-only (get-oracle-address)
+    (var-get oracle-address))
+
+(define-read-only (get-mint-multiplier)
+    (var-get mint-multiplier))
+
+(define-read-only (get-max-mint-per-update)
+    (var-get max-mint-per-update))
+
+(define-read-only (get-cooldown-period)
+    (var-get cooldown-period))
+
+(define-read-only (is-oracle-authorized (oracle principal))
+    (default-to false (map-get? authorized-oracles oracle)))
+
+(define-read-only (get-user-last-mint (user principal))
+    (default-to u0 (map-get? user-last-mint user)))
+
+(define-read-only (get-mood-history (index uint))
+    (map-get? mood-history index))
+
+(define-read-only (can-user-mint (user principal))
+    (let ((last-mint (get-user-last-mint user))
+          (current-block stacks-block-height))
+        (>= (- current-block last-mint) (var-get cooldown-period))))
+
+(define-read-only (calculate-mint-amount (mood int))
+    (let ((base-amount (var-get mint-multiplier)))
+        (if (> mood 0)
+            (* base-amount (to-uint mood))
+            (/ base-amount (to-uint (- 0 mood))))))
+
+(define-read-only (get-sentiment-category (mood int))
+    (if (>= mood 75)
+        "euphoric"
+        (if (>= mood 25)
+            "positive"
+            (if (>= mood -25)
+                "neutral"
+                (if (>= mood -75)
+                    "negative"
+                    "despair")))))
+
+(define-public (set-oracle (new-oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set oracle-address (some new-oracle))
+        (map-set authorized-oracles new-oracle true)
+        (ok true)))
+
+(define-public (authorize-oracle (oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set authorized-oracles oracle true)
+        (ok true)))
+
+(define-public (revoke-oracle (oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-delete authorized-oracles oracle)
+        (ok true)))
+
+(define-public (set-mint-multiplier (new-multiplier uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set mint-multiplier new-multiplier)
+        (ok true)))
+
+(define-public (set-max-mint-per-update (new-max uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set max-mint-per-update new-max)
+        (ok true)))
+
+(define-public (set-cooldown-period (new-cooldown uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set cooldown-period new-cooldown)
+        (ok true)))
+
+(define-public (update-mood (new-mood int))
+    (begin
+        (asserts! (is-oracle-authorized tx-sender) err-oracle-not-authorized)
+        (asserts! (and (>= new-mood -100) (<= new-mood 100)) err-invalid-mood)
+        (var-set current-mood new-mood)
+        (var-set last-mood-update stacks-block-height)
+        (map-set mood-history stacks-block-height {
+            mood: new-mood,
+            timestamp: stacks-block-height,
+            minter: tx-sender
+        })
+        (ok true)))
+
+(define-public (mint-based-on-mood)
+    (let ((current-mood-value (var-get current-mood))
+          (mint-amount (calculate-mint-amount current-mood-value))
+          (capped-amount (if (> mint-amount (var-get max-mint-per-update))
+                            (var-get max-mint-per-update)
+                            mint-amount)))
+        (asserts! (can-user-mint tx-sender) err-cooldown-active)
+        (asserts! (<= capped-amount (var-get max-mint-per-update)) err-mint-limit-exceeded)
+        (try! (ft-mint? mood-token capped-amount tx-sender))
+        (var-set total-minted (+ (var-get total-minted) capped-amount))
+        (map-set user-last-mint tx-sender stacks-block-height)
+        (ok capped-amount)))
+
+(define-public (mint-tokens-for-mood (recipient principal) (mood int))
+    (let ((mint-amount (calculate-mint-amount mood))
+          (capped-amount (if (> mint-amount (var-get max-mint-per-update))
+                            (var-get max-mint-per-update)
+                            mint-amount)))
+        (asserts! (is-oracle-authorized tx-sender) err-oracle-not-authorized)
+        (asserts! (and (>= mood -100) (<= mood 100)) err-invalid-mood)
+        (asserts! (<= capped-amount (var-get max-mint-per-update)) err-mint-limit-exceeded)
+        (try! (ft-mint? mood-token capped-amount recipient))
+        (var-set total-minted (+ (var-get total-minted) capped-amount))
+        (var-set current-mood mood)
+        (var-set last-mood-update stacks-block-height)
+        (map-set mood-history stacks-block-height {
+            mood: mood,
+            timestamp: stacks-block-height,
+            minter: tx-sender
+        })
+        (ok capped-amount)))
+
+(define-public (transfer (amount uint) (sender principal) (recipient principal) (memo (optional (buff 34))))
+    (begin
+        (asserts! (or (is-eq tx-sender sender) (is-eq contract-caller sender)) err-owner-only)
+        (ft-transfer? mood-token amount sender recipient)))
+
+(define-public (burn (amount uint))
+    (begin
+        (asserts! (>= (ft-get-balance mood-token tx-sender) amount) err-insufficient-balance)
+        (ft-burn? mood-token amount tx-sender)))
+
+(define-public (emergency-mint (amount uint) (recipient principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (try! (ft-mint? mood-token amount recipient))
+        (var-set total-minted (+ (var-get total-minted) amount))
+        (ok amount)))
+
+(map-set authorized-oracles contract-owner true)
