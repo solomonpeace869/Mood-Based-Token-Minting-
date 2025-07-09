@@ -7,6 +7,7 @@
 (define-constant err-insufficient-balance (err u103))
 (define-constant err-mint-limit-exceeded (err u104))
 (define-constant err-cooldown-active (err u105))
+(define-constant err-insufficient-rewards (err u106))
 
 (define-data-var oracle-address (optional principal) none)
 (define-data-var current-mood int 0)
@@ -15,6 +16,8 @@
 (define-data-var mint-multiplier uint u100)
 (define-data-var max-mint-per-update uint u1000)
 (define-data-var cooldown-period uint u144)
+(define-data-var total-burned uint u0)
+(define-data-var burn-reward-multiplier uint u50)
 
 (define-map user-last-mint principal uint)
 (define-map mood-history uint {mood: int, timestamp: uint, minter: principal})
@@ -56,6 +59,12 @@
 (define-read-only (get-cooldown-period)
     (var-get cooldown-period))
 
+(define-read-only (get-total-burned)
+    (var-get total-burned))
+
+(define-read-only (get-burn-reward-multiplier)
+    (var-get burn-reward-multiplier))
+
 (define-read-only (is-oracle-authorized (oracle principal))
     (default-to false (map-get? authorized-oracles oracle)))
 
@@ -86,6 +95,14 @@
                 (if (>= mood -75)
                     "negative"
                     "despair")))))
+
+(define-read-only (calculate-burn-reward (burn-amount uint) (mood int))
+    (let ((base-reward (/ (* burn-amount (var-get burn-reward-multiplier)) u100)))
+        (if (< mood -50)
+            (* base-reward u2)
+            (if (< mood 0)
+                (* base-reward u3)
+                base-reward))))
 
 (define-public (set-oracle (new-oracle principal))
     (begin
@@ -122,6 +139,12 @@
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
         (var-set cooldown-period new-cooldown)
+        (ok true)))
+
+(define-public (set-burn-reward-multiplier (new-multiplier uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set burn-reward-multiplier new-multiplier)
         (ok true)))
 
 (define-public (update-mood (new-mood int))
@@ -178,6 +201,16 @@
     (begin
         (asserts! (>= (ft-get-balance mood-token tx-sender) amount) err-insufficient-balance)
         (ft-burn? mood-token amount tx-sender)))
+
+(define-public (burn-with-mood-reward (amount uint))
+    (let ((current-mood-value (var-get current-mood))
+          (reward-amount (calculate-burn-reward amount current-mood-value)))
+        (asserts! (>= (ft-get-balance mood-token tx-sender) amount) err-insufficient-balance)
+        (asserts! (>= (ft-get-balance mood-token contract-owner) reward-amount) err-insufficient-rewards)
+        (try! (ft-burn? mood-token amount tx-sender))
+        (try! (ft-transfer? mood-token reward-amount contract-owner tx-sender))
+        (var-set total-burned (+ (var-get total-burned) amount))
+        (ok {burned: amount, reward: reward-amount})))
 
 (define-public (emergency-mint (amount uint) (recipient principal))
     (begin
