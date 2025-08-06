@@ -8,6 +8,8 @@
 (define-constant err-mint-limit-exceeded (err u104))
 (define-constant err-cooldown-active (err u105))
 (define-constant err-insufficient-rewards (err u106))
+(define-constant err-no-stake (err u107))
+(define-constant err-insufficient-stake (err u108))
 
 (define-data-var oracle-address (optional principal) none)
 (define-data-var current-mood int 0)
@@ -18,10 +20,13 @@
 (define-data-var cooldown-period uint u144)
 (define-data-var total-burned uint u0)
 (define-data-var burn-reward-multiplier uint u50)
+(define-data-var total-staked uint u0)
+(define-data-var staking-reward-rate uint u10)
 
 (define-map user-last-mint principal uint)
 (define-map mood-history uint {mood: int, timestamp: uint, minter: principal})
 (define-map authorized-oracles principal bool)
+(define-map user-stakes principal {amount: uint, start-block: uint, last-claim: uint})
 
 (define-read-only (get-name)
     (ok "Mood Token"))
@@ -65,6 +70,15 @@
 (define-read-only (get-burn-reward-multiplier)
     (var-get burn-reward-multiplier))
 
+(define-read-only (get-total-staked)
+    (var-get total-staked))
+
+(define-read-only (get-staking-reward-rate)
+    (var-get staking-reward-rate))
+
+(define-read-only (get-user-stake (user principal))
+    (map-get? user-stakes user))
+
 (define-read-only (is-oracle-authorized (oracle principal))
     (default-to false (map-get? authorized-oracles oracle)))
 
@@ -101,6 +115,14 @@
         (if (< mood -50)
             (* base-reward u2)
             (if (< mood 0)
+                (* base-reward u3)
+                base-reward))))
+
+(define-read-only (calculate-staking-reward (stake-amount uint) (blocks-staked uint) (mood int))
+    (let ((base-reward (/ (* (* stake-amount (var-get staking-reward-rate)) blocks-staked) u10000)))
+        (if (>= mood 50)
+            (* base-reward u2)
+            (if (>= mood 0)
                 (* base-reward u3)
                 base-reward))))
 
@@ -145,6 +167,12 @@
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
         (var-set burn-reward-multiplier new-multiplier)
+        (ok true)))
+
+(define-public (set-staking-reward-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set staking-reward-rate new-rate)
         (ok true)))
 
 (define-public (update-mood (new-mood int))
@@ -211,6 +239,53 @@
         (try! (ft-transfer? mood-token reward-amount contract-owner tx-sender))
         (var-set total-burned (+ (var-get total-burned) amount))
         (ok {burned: amount, reward: reward-amount})))
+
+(define-public (stake-tokens (amount uint))
+    (begin
+        (asserts! (>= (ft-get-balance mood-token tx-sender) amount) err-insufficient-balance)
+        (try! (ft-transfer? mood-token amount tx-sender (as-contract tx-sender)))
+        (match (map-get? user-stakes tx-sender)
+            existing-stake (map-set user-stakes tx-sender {
+                amount: (+ (get amount existing-stake) amount),
+                start-block: (get start-block existing-stake),
+                last-claim: stacks-block-height
+            })
+            (map-set user-stakes tx-sender {
+                amount: amount,
+                start-block: stacks-block-height,
+                last-claim: stacks-block-height
+            }))
+        (var-set total-staked (+ (var-get total-staked) amount))
+        (ok amount)))
+
+(define-public (unstake-tokens (amount uint))
+    (let ((stake-info (unwrap! (map-get? user-stakes tx-sender) err-no-stake)))
+        (asserts! (>= (get amount stake-info) amount) err-insufficient-stake)
+        (try! (as-contract (ft-transfer? mood-token amount tx-sender tx-sender)))
+        (if (is-eq (get amount stake-info) amount)
+            (map-delete user-stakes tx-sender)
+            (map-set user-stakes tx-sender {
+                amount: (- (get amount stake-info) amount),
+                start-block: (get start-block stake-info),
+                last-claim: (get last-claim stake-info)
+            }))
+        (var-set total-staked (- (var-get total-staked) amount))
+        (ok amount)))
+
+(define-public (claim-staking-rewards)
+    (let ((stake-info (unwrap! (map-get? user-stakes tx-sender) err-no-stake))
+          (blocks-staked (- stacks-block-height (get last-claim stake-info)))
+          (current-mood-value (var-get current-mood))
+          (reward-amount (calculate-staking-reward (get amount stake-info) blocks-staked current-mood-value)))
+        (asserts! (> blocks-staked u0) err-insufficient-balance)
+        (try! (as-contract (ft-mint? mood-token reward-amount tx-sender)))
+        (map-set user-stakes tx-sender {
+            amount: (get amount stake-info),
+            start-block: (get start-block stake-info),
+            last-claim: stacks-block-height
+        })
+        (var-set total-minted (+ (var-get total-minted) reward-amount))
+        (ok reward-amount)))
 
 (define-public (emergency-mint (amount uint) (recipient principal))
     (begin
