@@ -10,6 +10,7 @@
 (define-constant err-insufficient-rewards (err u106))
 (define-constant err-no-stake (err u107))
 (define-constant err-insufficient-stake (err u108))
+(define-constant err-invalid-range (err u109))
 
 (define-data-var oracle-address (optional principal) none)
 (define-data-var current-mood int 0)
@@ -22,6 +23,10 @@
 (define-data-var burn-reward-multiplier uint u50)
 (define-data-var total-staked uint u0)
 (define-data-var staking-reward-rate uint u10)
+(define-data-var mood-streak-count uint u0)
+(define-data-var mood-streak-direction int 0)
+(define-data-var total-mood-updates uint u0)
+(define-data-var mood-sum int 0)
 
 (define-map user-last-mint principal uint)
 (define-map mood-history uint {mood: int, timestamp: uint, minter: principal})
@@ -79,6 +84,20 @@
 (define-read-only (get-user-stake (user principal))
     (map-get? user-stakes user))
 
+(define-read-only (get-mood-streak-count)
+    (var-get mood-streak-count))
+
+(define-read-only (get-mood-streak-direction)
+    (var-get mood-streak-direction))
+
+(define-read-only (get-total-mood-updates)
+    (var-get total-mood-updates))
+
+(define-read-only (get-mood-average)
+    (if (> (var-get total-mood-updates) u0)
+        (/ (var-get mood-sum) (to-int (var-get total-mood-updates)))
+        0))
+
 (define-read-only (is-oracle-authorized (oracle principal))
     (default-to false (map-get? authorized-oracles oracle)))
 
@@ -125,6 +144,45 @@
             (if (>= mood 0)
                 (* base-reward u3)
                 base-reward))))
+
+(define-read-only (get-mood-trend-analysis (period-blocks uint))
+    (let ((current-block stacks-block-height)
+          (start-block (if (>= current-block period-blocks)
+                           (- current-block period-blocks)
+                           u0)))
+        {
+            average: (get-mood-average),
+            streak: (var-get mood-streak-count),
+            direction: (var-get mood-streak-direction),
+            updates: (var-get total-mood-updates),
+            period-start: start-block,
+            current-mood: (var-get current-mood)
+        }))
+
+(define-read-only (get-mood-volatility-score)
+    (let ((avg (get-mood-average))
+          (current (var-get current-mood))
+          (streak (var-get mood-streak-count))
+          (diff (- current avg)))
+        (if (> (var-get total-mood-updates) u5)
+            (+ (to-uint (if (>= diff 0) diff (- 0 diff))) streak)
+            u0)))
+
+(define-read-only (get-mood-range-count (min-mood int) (max-mood int) (start-block uint) (end-block uint))
+    (let ((search-start (if (< start-block end-block) start-block end-block))
+          (search-end (if (< start-block end-block) end-block start-block)))
+        (asserts! (and (>= min-mood -100) (<= max-mood 100) (< min-mood max-mood)) err-invalid-range)
+        (ok (fold count-moods-in-range 
+                  (list search-start (+ search-start u1) (+ search-start u2) (+ search-start u3) (+ search-start u4))
+                  {min: min-mood, max: max-mood, count: u0}))))
+
+(define-private (count-moods-in-range (block-num uint) (state {min: int, max: int, count: uint}))
+    (match (map-get? mood-history block-num)
+        mood-entry (if (and (>= (get mood mood-entry) (get min state))
+                            (<= (get mood mood-entry) (get max state)))
+                       {min: (get min state), max: (get max state), count: (+ (get count state) u1)}
+                       state)
+        state))
 
 (define-public (set-oracle (new-oracle principal))
     (begin
@@ -176,11 +234,31 @@
         (ok true)))
 
 (define-public (update-mood (new-mood int))
-    (begin
+    (let ((prev-mood (var-get current-mood))
+          (current-direction (var-get mood-streak-direction))
+          (current-streak (var-get mood-streak-count)))
         (asserts! (is-oracle-authorized tx-sender) err-oracle-not-authorized)
         (asserts! (and (>= new-mood -100) (<= new-mood 100)) err-invalid-mood)
         (var-set current-mood new-mood)
         (var-set last-mood-update stacks-block-height)
+        (var-set total-mood-updates (+ (var-get total-mood-updates) u1))
+        (var-set mood-sum (+ (var-get mood-sum) new-mood))
+        (let ((mood-change (- new-mood prev-mood)))
+            (if (> mood-change 0)
+                (if (> current-direction 0)
+                    (var-set mood-streak-count (+ current-streak u1))
+                    (begin
+                        (var-set mood-streak-direction 1)
+                        (var-set mood-streak-count u1)))
+                (if (< mood-change 0)
+                    (if (< current-direction 0)
+                        (var-set mood-streak-count (+ current-streak u1))
+                        (begin
+                            (var-set mood-streak-direction -1)
+                            (var-set mood-streak-count u1)))
+                    (begin
+                        (var-set mood-streak-direction 0)
+                        (var-set mood-streak-count u0)))))
         (map-set mood-history stacks-block-height {
             mood: new-mood,
             timestamp: stacks-block-height,
