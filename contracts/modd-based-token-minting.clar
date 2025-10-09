@@ -11,6 +11,9 @@
 (define-constant err-no-stake (err u107))
 (define-constant err-insufficient-stake (err u108))
 (define-constant err-invalid-range (err u109))
+(define-constant err-lock-not-found (err u110))
+(define-constant err-lock-not-expired (err u111))
+(define-constant err-invalid-lock-period (err u112))
 
 (define-data-var oracle-address (optional principal) none)
 (define-data-var current-mood int 0)
@@ -27,11 +30,16 @@
 (define-data-var mood-streak-direction int 0)
 (define-data-var total-mood-updates uint u0)
 (define-data-var mood-sum int 0)
+(define-data-var total-locked uint u0)
+(define-data-var lock-bonus-rate uint u20)
+(define-data-var min-lock-period uint u1008)
+(define-data-var next-lock-id uint u0)
 
 (define-map user-last-mint principal uint)
 (define-map mood-history uint {mood: int, timestamp: uint, minter: principal})
 (define-map authorized-oracles principal bool)
 (define-map user-stakes principal {amount: uint, start-block: uint, last-claim: uint})
+(define-map time-locks {user: principal, lock-id: uint} {amount: uint, unlock-block: uint, created-block: uint})
 
 (define-read-only (get-name)
     (ok "Mood Token"))
@@ -97,6 +105,18 @@
     (if (> (var-get total-mood-updates) u0)
         (/ (var-get mood-sum) (to-int (var-get total-mood-updates)))
         0))
+
+(define-read-only (get-total-locked)
+    (var-get total-locked))
+
+(define-read-only (get-lock-bonus-rate)
+    (var-get lock-bonus-rate))
+
+(define-read-only (get-min-lock-period)
+    (var-get min-lock-period))
+
+(define-read-only (get-time-lock (user principal) (lock-id uint))
+    (map-get? time-locks {user: user, lock-id: lock-id}))
 
 (define-read-only (is-oracle-authorized (oracle principal))
     (default-to false (map-get? authorized-oracles oracle)))
@@ -184,6 +204,14 @@
                        state)
         state))
 
+(define-read-only (calculate-lock-bonus (lock-amount uint) (lock-duration uint) (mood int))
+    (let ((base-bonus (/ (* (* lock-amount (var-get lock-bonus-rate)) lock-duration) u100000)))
+        (if (>= mood 50)
+            (* base-bonus u3)
+            (if (>= mood 0)
+                (* base-bonus u2)
+                base-bonus))))
+
 (define-public (set-oracle (new-oracle principal))
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
@@ -231,6 +259,18 @@
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
         (var-set staking-reward-rate new-rate)
+        (ok true)))
+
+(define-public (set-lock-bonus-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set lock-bonus-rate new-rate)
+        (ok true)))
+
+(define-public (set-min-lock-period (new-period uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set min-lock-period new-period)
         (ok true)))
 
 (define-public (update-mood (new-mood int))
@@ -364,6 +404,45 @@
         })
         (var-set total-minted (+ (var-get total-minted) reward-amount))
         (ok reward-amount)))
+
+(define-public (create-time-lock (amount uint) (lock-period uint))
+    (let ((current-lock-id (var-get next-lock-id))
+          (unlock-block (+ stacks-block-height lock-period)))
+        (asserts! (>= (ft-get-balance mood-token tx-sender) amount) err-insufficient-balance)
+        (asserts! (>= lock-period (var-get min-lock-period)) err-invalid-lock-period)
+        (try! (ft-transfer? mood-token amount tx-sender (as-contract tx-sender)))
+        (map-set time-locks {user: tx-sender, lock-id: current-lock-id} {
+            amount: amount,
+            unlock-block: unlock-block,
+            created-block: stacks-block-height
+        })
+        (var-set next-lock-id (+ current-lock-id u1))
+        (var-set total-locked (+ (var-get total-locked) amount))
+        (ok current-lock-id)))
+
+(define-public (unlock-time-lock (lock-id uint))
+    (let ((lock-key {user: tx-sender, lock-id: lock-id})
+          (lock-info (unwrap! (map-get? time-locks lock-key) err-lock-not-found))
+          (current-mood-value (var-get current-mood))
+          (lock-duration (- (get unlock-block lock-info) (get created-block lock-info)))
+          (bonus-amount (calculate-lock-bonus (get amount lock-info) lock-duration current-mood-value)))
+        (asserts! (>= stacks-block-height (get unlock-block lock-info)) err-lock-not-expired)
+        (try! (as-contract (ft-transfer? mood-token (get amount lock-info) tx-sender tx-sender)))
+        (try! (as-contract (ft-mint? mood-token bonus-amount tx-sender)))
+        (map-delete time-locks lock-key)
+        (var-set total-locked (- (var-get total-locked) (get amount lock-info)))
+        (var-set total-minted (+ (var-get total-minted) bonus-amount))
+        (ok {unlocked: (get amount lock-info), bonus: bonus-amount})))
+
+(define-public (emergency-unlock (lock-id uint))
+    (let ((lock-key {user: tx-sender, lock-id: lock-id})
+          (lock-info (unwrap! (map-get? time-locks lock-key) err-lock-not-found))
+          (penalty-amount (/ (get amount lock-info) u10)))
+        (try! (as-contract (ft-transfer? mood-token (- (get amount lock-info) penalty-amount) tx-sender tx-sender)))
+        (map-delete time-locks lock-key)
+        (var-set total-locked (- (var-get total-locked) (get amount lock-info)))
+        (var-set total-burned (+ (var-get total-burned) penalty-amount))
+        (ok (- (get amount lock-info) penalty-amount))))
 
 (define-public (emergency-mint (amount uint) (recipient principal))
     (begin
